@@ -1,0 +1,621 @@
+# Cedar + Mastra Integration Rules
+
+## Overview
+This project uses **Cedar OS** for frontend state management and UI interactions, and **Mastra** for backend AI agent orchestration. Understanding how these systems work together is critical.
+
+---
+
+## Architecture Principles
+
+### Request Flow
+1. User sends message via Cedar chat interface
+2. Cedar sends request to Mastra backend agent
+3. Mastra agent processes request using tools
+4. Tools return Cedar-structured responses
+5. Cedar automatically updates frontend state
+6. UI re-renders with new state
+
+### Key Concept: Cedar-Structured Responses
+Backend Mastra tools can return special responses that automatically update frontend state without explicit agent orchestration:
+
+```typescript
+// Backend tool returns this
+{
+  type: 'setState' as const,
+  stateKey: 'currentFile',
+  setterKey: 'showFile',
+  args: {
+    path: '/path/to/file',
+    content: 'file contents'
+  },
+  _raw: {
+    success: true,
+    path: '/path/to/file'
+  }
+}
+```
+
+Cedar intercepts this and calls the corresponding frontend state setter automatically.
+
+---
+
+## Frontend Patterns (Next.js App)
+
+### 1. State Management with useRegisterState
+
+**When to use:** For states that need custom setters (state manipulation logic).
+
+**Pattern:**
+```typescript
+import { useRegisterState } from 'cedar-os';
+
+// Define state with React.useState (NOT useCedarState when using custom setters)
+const [files, setFiles] = React.useState<FileNode[]>([]);
+
+// Register state with Cedar and define custom setters
+useRegisterState({
+  key: 'files',
+  description: 'All files in the current sandbox',
+  value: files,
+  setValue: setFiles,
+  stateSetters: {
+    updateFileTree: {
+      name: 'updateFileTree',
+      description: 'Update the file tree structure from sandbox',
+      argsSchema: z.object({
+        files: z.array(z.any()).describe('Array of file nodes'),
+      }),
+      execute: (currentState, setValue, args: { files: FileNode[] }) => {
+        console.log('[STATE SETTER] updateFileTree called with:', args.files);
+        setValue(args.files);
+      },
+    },
+  },
+});
+```
+
+**Critical Rules:**
+- Use `React.useState` + `useRegisterState` for states with custom setters
+- Use `useCedarState` ONLY for simple states without custom setters
+- Never use both for the same state - it causes conflicts
+- State key must be unique and match backend tool responses
+- Setter key must match the `setterKey` in backend tool responses
+- Always include `value` and `setValue` when defining `stateSetters`
+
+### 2. Frontend Tools with useRegisterFrontendTool
+
+**When to use:** For tools the agent can call directly to manipulate UI (rare, prefer state setters).
+
+**Pattern:**
+```typescript
+import { useRegisterFrontendTool } from 'cedar-os';
+
+useRegisterFrontendTool({
+  name: 'show-file-content',
+  description: 'Display the content of a file in the code preview',
+  argsSchema: z.object({
+    path: z.string().describe('The path of the file'),
+    content: z.string().describe('The content of the file'),
+    language: z.string().optional().describe('Programming language'),
+  }),
+  execute: async (args) => {
+    console.log('[FRONTEND TOOL] show-file-content called with:', args);
+    const file: CodeFile = {
+      path: args.path,
+      content: args.content,
+      language: args.language || 'text',
+      lastModified: new Date().toISOString(),
+    };
+    setCurrentFile(file);
+    setViewMode('preview');
+  },
+});
+```
+
+**When to prefer state setters over frontend tools:**
+- State setters: Backend tools auto-update UI (preferred for most cases)
+- Frontend tools: Agent explicitly calls tool to update UI (use sparingly)
+
+### 3. Subscribe State to Backend with useSubscribeStateToAgentContext
+
+**When to use:** Send frontend state to backend agent for context.
+
+**Pattern:**
+```typescript
+import { useSubscribeStateToAgentContext } from 'cedar-os';
+
+useSubscribeStateToAgentContext(
+  'sandbox',  // Must match a registered state key
+  (sandbox: SandboxInfo | null) => ({
+    'sandbox-status': sandbox ? {
+      id: sandbox.id,
+      status: sandbox.status,
+      url: sandbox.url,
+    } : null,
+  }),
+  {
+    showInChat: true,
+    color: '#8B5CF6',
+  }
+);
+```
+
+**Critical Rules:**
+- First parameter must match an existing `useRegisterState` key
+- Transform function should return serializable data
+- Avoid reactive dependencies (like `files.length`) inside transform function
+
+### 4. Message Renderers
+
+**Location:** `src/cedar/messageRenderers.tsx`
+
+**Pattern for Mastra Events:**
+```typescript
+import { createMessageRenderer, CustomMastraMessage } from 'cedar-os';
+
+type ToolCallMessage = CustomMastraMessage<'tool-call'>;
+
+export const ToolCallRenderer = createMessageRenderer<ToolCallMessage>({
+  type: 'tool-call',
+  namespace: 'mastra',
+  render: (message) => {
+    const toolName = message.payload?.toolName || 'Unknown Tool';
+    return (
+      <div className="flex items-center gap-2 p-2 text-sm text-blue-600">
+        <span>🔧</span>
+        <span>Calling tool: <span className="font-semibold">{toolName}</span></span>
+      </div>
+    );
+  },
+  validateMessage: (msg): msg is ToolCallMessage => {
+    return msg.type === 'tool-call' && 'payload' in msg;
+  },
+});
+```
+
+**Register in layout:**
+```typescript
+// src/app/layout.tsx
+import { messageRenderers } from '@/cedar/messageRenderers';
+
+<CedarCopilot
+  messageRenderers={messageRenderers}
+  // ... other props
+>
+```
+
+**Critical Rules:**
+- Use `CustomMastraMessage<T>` for Mastra streaming events (tool-call, tool-result, etc.)
+- Use `CustomMessage<T, P>` for custom app-specific messages
+- Set `namespace: 'mastra'` when overriding Mastra's default renderers
+- Always include `validateMessage` for proper type narrowing
+- Export as array: `export const messageRenderers = [Renderer1, Renderer2]`
+
+---
+
+## Backend Patterns (Mastra Tools)
+
+### 1. Creating Cedar-Compatible Tools
+
+**Location:** `src/backend/src/mastra/tools/*.ts`
+
+**Pattern:**
+```typescript
+import { createTool } from '@mastra/core/tools';
+import z from 'zod';
+
+export const writeFile = createTool({
+  id: 'writeFile',
+  description: 'Write a file to the sandbox',
+  inputSchema: z.object({
+    sandboxId: z.string().describe('The sandboxId'),
+    path: z.string().describe('File path'),
+    content: z.string().describe('File content'),
+  }),
+  outputSchema: z
+    .object({
+      success: z.boolean(),
+      path: z.string(),
+    })
+    .or(z.object({ error: z.string() }))
+    .or(
+      z.object({
+        type: z.literal('setState'),
+        stateKey: z.string(),
+        setterKey: z.string(),
+        args: z.any(),
+        _raw: z.any(),
+      }),
+    ),
+  execute: async ({ context }) => {
+    try {
+      // Do the actual work
+      await sandbox.files.write(context.path, context.content);
+
+      // Return Cedar-structured response
+      return {
+        type: 'setState' as const,  // CRITICAL: Use 'as const'
+        stateKey: 'currentFile',     // Must match frontend state key
+        setterKey: 'showFile',       // Must match state setter name
+        args: {                      // Arguments for the setter
+          path: context.path,
+          content: context.content,
+        },
+        _raw: {                      // Original response for backward compatibility
+          success: true,
+          path: context.path,
+        },
+      };
+    } catch (e) {
+      return { error: JSON.stringify(e) };
+    }
+  },
+});
+```
+
+**Critical Rules:**
+- Always use `type: 'setState' as const` (literal type required)
+- `stateKey` must exactly match frontend `useRegisterState` key
+- `setterKey` must exactly match the state setter name
+- Include `_raw` for backward compatibility and debugging
+- Add Cedar response type to outputSchema union
+- Return error object on failure: `{ error: string }`
+
+### 2. When to Use Cedar Responses
+
+**Use Cedar responses when:**
+- ✅ Tool should auto-update UI (read/write files, build file tree)
+- ✅ Tool creates/updates resources that have UI representation
+- ✅ Want seamless UI updates without agent orchestration
+- ✅ Tool result directly maps to a state update
+
+**Don't use Cedar responses when:**
+- ❌ Tool is purely computational (no UI impact)
+- ❌ Agent needs to interpret result before UI update
+- ❌ Tool is a query that agent will process further
+- ❌ Tool has side effects agent needs to coordinate
+
+### 3. Common Cedar Tool Patterns
+
+#### Pattern A: Auto-Display File Content
+```typescript
+return {
+  type: 'setState' as const,
+  stateKey: 'currentFile',
+  setterKey: 'showFile',
+  args: {
+    path: filePath,
+    content: fileContent,
+  },
+  _raw: { success: true, path: filePath },
+};
+```
+
+#### Pattern B: Auto-Update File Tree
+```typescript
+return {
+  type: 'setState' as const,
+  stateKey: 'files',
+  setterKey: 'updateFileTree',
+  args: {
+    files: fileTreeArray,
+  },
+  _raw: { files: fileTreeArray, rootPath: '/home/user' },
+};
+```
+
+#### Pattern C: Auto-Update Sandbox Info with URL
+```typescript
+return {
+  type: 'setState' as const,
+  stateKey: 'sandbox',
+  setterKey: 'updateSandbox',
+  args: {
+    id: sandboxId,
+    status: 'active' as const,
+    port: 3000,
+    url: `https://${host}`,
+    startedAt: new Date().toISOString(),
+  },
+  _raw: { sandboxId, port: 3000 },
+};
+```
+
+---
+
+## Common Mistakes and Solutions
+
+### ❌ Mistake 1: Using Both useCedarState and useRegisterState
+```typescript
+// WRONG - causes conflicts
+const [files, setFiles] = useCedarState({ key: 'files', initialValue: [] });
+useRegisterState({ key: 'files', value: files, setValue: setFiles, ... });
+```
+
+**✅ Solution:**
+```typescript
+// RIGHT - use one or the other
+const [files, setFiles] = React.useState<FileNode[]>([]);
+useRegisterState({ key: 'files', value: files, setValue: setFiles, ... });
+```
+
+### ❌ Mistake 2: Missing 'as const' on setState Type
+```typescript
+// WRONG - type inference fails
+return {
+  type: 'setState',  // Inferred as string
+  stateKey: 'files',
+  ...
+};
+```
+
+**✅ Solution:**
+```typescript
+// RIGHT
+return {
+  type: 'setState' as const,  // Literal type
+  stateKey: 'files',
+  ...
+};
+```
+
+### ❌ Mistake 3: Mismatched Keys
+```typescript
+// Frontend
+useRegisterState({ key: 'currentFile', stateSetters: { showFile: ... } });
+
+// Backend - WRONG keys
+return {
+  type: 'setState' as const,
+  stateKey: 'file',        // Should be 'currentFile'
+  setterKey: 'displayFile', // Should be 'showFile'
+  ...
+};
+```
+
+**✅ Solution:**
+```typescript
+// Backend - matching keys
+return {
+  type: 'setState' as const,
+  stateKey: 'currentFile',  // Exact match
+  setterKey: 'showFile',    // Exact match
+  ...
+};
+```
+
+### ❌ Mistake 4: Duplicate Frontend Tools and State Setters
+```typescript
+// WRONG - duplication causes confusion
+useRegisterState({
+  key: 'files',
+  stateSetters: { updateFileTree: ... }
+});
+
+useRegisterFrontendTool({
+  name: 'update-file-tree',  // Duplicates state setter
+  execute: async (args) => setFiles(args.files)
+});
+```
+
+**✅ Solution:** Choose one approach:
+```typescript
+// Preferred: Use state setters with Cedar-structured responses
+useRegisterState({
+  key: 'files',
+  stateSetters: { updateFileTree: ... }
+});
+// Backend tool returns Cedar response → auto-triggers setter
+```
+
+### ❌ Mistake 5: Wrong Message Type for Mastra Events
+```typescript
+// WRONG - custom message type
+type ToolCallMessage = CustomMessage<'tool-call', { payload: any }>;
+```
+
+**✅ Solution:**
+```typescript
+// RIGHT - Mastra message type
+type ToolCallMessage = CustomMastraMessage<'tool-call'>;
+```
+
+---
+
+## Debugging Checklist
+
+### Frontend Not Updating After Tool Call
+
+1. **Check console logs:**
+   - `[STATE SETTER]` prefix = state setter was called
+   - `[FRONTEND TOOL]` prefix = frontend tool was called
+   - Neither = Cedar didn't recognize response
+
+2. **Verify state registration:**
+   ```typescript
+   // Must have matching key
+   useRegisterState({ key: 'currentFile', ... })
+   ```
+
+3. **Verify backend response structure:**
+   ```typescript
+   // Check debugger for tool result
+   {
+     type: 'setState',  // Must be present
+     stateKey: 'currentFile',  // Must match frontend
+     setterKey: 'showFile',    // Must match frontend
+     args: { ... }
+   }
+   ```
+
+4. **Check for errors:**
+   - Open Cedar debugger (DebuggerPanel component)
+   - Look for "fallback:unhandled" or "unknown" messages
+   - Check browser console for Cedar errors
+
+5. **Verify outputSchema includes Cedar response:**
+   ```typescript
+   outputSchema: z.object({ ... })
+     .or(z.object({ error: z.string() }))
+     .or(z.object({
+       type: z.literal('setState'),
+       stateKey: z.string(),
+       setterKey: z.string(),
+       args: z.any(),
+       _raw: z.any(),
+     }))
+   ```
+
+### Message Rendering Issues
+
+1. **Check message type:**
+   - Open Cedar debugger → Response Handlers
+   - Look for "fallback:unhandled" or "unknown:*" tags
+
+2. **Verify message renderer:**
+   ```typescript
+   // Must use CustomMastraMessage for Mastra events
+   type ToolCallMessage = CustomMastraMessage<'tool-call'>;
+   
+   // Must set namespace for overrides
+   createMessageRenderer<ToolCallMessage>({
+     type: 'tool-call',
+     namespace: 'mastra',  // Required for override
+     ...
+   })
+   ```
+
+3. **Verify registration:**
+   ```typescript
+   // layout.tsx
+   import { messageRenderers } from '@/cedar/messageRenderers';
+   
+   <CedarCopilot messageRenderers={messageRenderers} ... />
+   ```
+
+---
+
+## File Organization
+
+```
+src/
+├── app/
+│   ├── layout.tsx              # Register messageRenderers here
+│   └── page.tsx                # Define states and tools here
+├── cedar/
+│   ├── messageRenderers.tsx    # Custom message renderers
+│   └── components/
+│       └── text/
+│           └── ShimmerText.tsx # Reusable UI components
+├── backend/
+│   └── src/
+│       └── mastra/
+│           ├── agents/
+│           │   └── coding-agent.ts  # Agent configuration
+│           └── tools/
+│               └── e2b.ts           # Tool definitions with Cedar responses
+└── types/
+    └── *.ts                    # Shared TypeScript types
+```
+
+---
+
+## Best Practices Summary
+
+### Frontend
+1. Use `React.useState` + `useRegisterState` for states with custom setters
+2. Use `useCedarState` ONLY for simple states without setters
+3. Never duplicate state management approaches
+4. Keep state keys unique and descriptive
+5. Add console logs during development for debugging
+6. Remove console logs before production
+
+### Backend
+7. Return Cedar-structured responses for UI-impacting tools
+8. Always use `type: 'setState' as const`
+9. Match `stateKey` and `setterKey` exactly to frontend
+10. Include `_raw` field for backward compatibility
+11. Add Cedar response type to outputSchema union
+12. Return `{ error: string }` on failures
+
+### Message Rendering
+13. Use `CustomMastraMessage<T>` for Mastra events
+14. Use `CustomMessage<T, P>` for custom messages
+15. Set `namespace: 'mastra'` when overriding defaults
+16. Always include `validateMessage` function
+17. Register all renderers in `layout.tsx`
+
+### Debugging
+18. Use console logs with prefixes: `[STATE SETTER]`, `[FRONTEND TOOL]`
+19. Use Cedar debugger panel for response inspection
+20. Check browser console for Cedar errors
+21. Verify state keys match exactly between frontend/backend
+22. Test Cedar responses in isolation before full integration
+
+---
+
+## Quick Reference
+
+### Frontend State Declaration
+```typescript
+const [state, setState] = React.useState<Type>(initialValue);
+useRegisterState({
+  key: 'stateKey',
+  description: 'Description',
+  value: state,
+  setValue: setState,
+  stateSetters: {
+    setterName: {
+      name: 'setterName',
+      description: 'Setter description',
+      argsSchema: z.object({ ... }),
+      execute: (currentState, setValue, args) => {
+        console.log('[STATE SETTER] setterName called with:', args);
+        setValue(args.newValue);
+      },
+    },
+  },
+});
+```
+
+### Backend Cedar Response
+```typescript
+return {
+  type: 'setState' as const,
+  stateKey: 'stateKey',      // Match frontend
+  setterKey: 'setterName',   // Match frontend
+  args: {
+    // Arguments matching setter's argsSchema
+  },
+  _raw: {
+    // Original response data
+  },
+};
+```
+
+### Message Renderer
+```typescript
+import { createMessageRenderer, CustomMastraMessage } from 'cedar-os';
+
+type MyMessage = CustomMastraMessage<'my-type'>;
+
+export const MyRenderer = createMessageRenderer<MyMessage>({
+  type: 'my-type',
+  namespace: 'mastra',
+  render: (message) => <div>{message.payload?.content}</div>,
+  validateMessage: (msg): msg is MyMessage => {
+    return msg.type === 'my-type' && 'payload' in msg;
+  },
+});
+```
+
+---
+
+## Additional Resources
+
+- **Cedar OS Docs:** https://docs.cedar-os.com
+- **Mastra Docs:** https://docs.mastra.ai
+- **Project Examples:**
+  - `src/app/page.tsx` - State management patterns
+  - `src/backend/src/mastra/tools/e2b.ts` - Tool Cedar responses
+  - `src/cedar/messageRenderers.tsx` - Message renderer patterns
