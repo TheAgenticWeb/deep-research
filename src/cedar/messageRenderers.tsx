@@ -1,3 +1,4 @@
+import React from "react";
 import { createMessageRenderer, CustomMastraMessage } from "cedar-os";
 
 // Define message types for Mastra streaming events
@@ -101,17 +102,34 @@ export const ResearchProgressRenderer = createMessageRenderer<ResearchProgressMe
     const completedQueries = message.payload?.completedQueries || [];
     const phase = message.payload?.phase || "initial";
 
+    const [isExpanded, setIsExpanded] = React.useState(true);
+
     return (
-      <div className="rounded-lg border border-purple-200 bg-purple-50 p-4 dark:border-purple-800 dark:bg-purple-950">
-        <div className="mb-3 flex items-center gap-2">
-          <span className="text-xl">🔍</span>
-          <div className="font-semibold text-purple-900 dark:text-purple-100">
-            Research in Progress ({phase} phase)
+      <div className="rounded-lg border border-purple-200 bg-purple-50 dark:border-purple-800 dark:bg-purple-950">
+        <button
+          onClick={() => setIsExpanded(!isExpanded)}
+          className="w-full p-4 text-left transition-colors hover:bg-purple-100 dark:hover:bg-purple-900"
+        >
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="text-xl">🔍</span>
+              <div className="font-semibold text-purple-900 dark:text-purple-100">
+                Research in Progress ({phase} phase)
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="text-xs text-purple-600 dark:text-purple-400">
+                {completedQueries.length} / {queries.length}
+              </div>
+              <span className="text-purple-600 dark:text-purple-400">
+                {isExpanded ? "▼" : "▶"}
+              </span>
+            </div>
           </div>
-        </div>
+        </button>
         
-        {queries.length > 0 && (
-          <div className="space-y-2">
+        {isExpanded && queries.length > 0 && (
+          <div className="space-y-2 px-4 pb-4">
             <div className="text-sm font-medium text-purple-800 dark:text-purple-200">
               Executing Queries:
             </div>
@@ -132,10 +150,6 @@ export const ResearchProgressRenderer = createMessageRenderer<ResearchProgressMe
             ))}
           </div>
         )}
-        
-        <div className="mt-3 text-xs text-purple-600 dark:text-purple-400">
-          {completedQueries.length} of {queries.length} queries completed
-        </div>
       </div>
     );
   },
@@ -242,8 +256,8 @@ export const ResearchResultsRenderer = createMessageRenderer<ResearchResultsMess
  * These will be passed to CedarCopilot in the layout
  */
 export const messageRenderers = [
-  ToolCallRenderer,
-  ToolResultRenderer,
+  // ToolCallRenderer,
+  // ToolResultRenderer,
   ResearchProgressRenderer,
   ResearchResultsRenderer,
 ];

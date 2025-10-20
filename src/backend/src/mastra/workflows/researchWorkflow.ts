@@ -1,6 +1,13 @@
 import { createWorkflow, createStep } from '@mastra/core/workflows';
 import { z } from 'zod';
 import { getGlobalRuntimeContext } from '../../utils/runtimeContextStore';
+import {
+  updateResearchPhaseTool,
+  addQueryTool,
+  updateQueryStatusTool,
+  addResearchResultTool,
+  addLearningTool,
+} from '../tools/cedarToolDefinitions';
 
 // Step 1: Research
 const researchStep = createStep({
@@ -41,7 +48,18 @@ const researchStep = createStep({
       const completedQueries: string[] = [];
       let currentPhase = 'initial';
 
-      // Emit initial progress
+      // Update UI: Set research phase to initial-research
+      try {
+        const phaseResult = await updateResearchPhaseTool.execute({
+          context: { phase: 'initial-research', message: `Researching: ${query}` },
+          runtimeContext,
+        });
+        console.log('[ResearchWorkflow] Phase updated:', phaseResult);
+      } catch (error) {
+        console.error('[ResearchWorkflow] Failed to update phase:', error);
+      }
+
+      // Emit initial progress (for chat panel)
       if (streamController) {
         const encoder = new TextEncoder();
         const message = {
@@ -103,20 +121,43 @@ const researchStep = createStep({
             if (!allQueries.includes(queryStr)) {
               allQueries.push(queryStr);
               
-              // Emit progress update with new query
-              const encoder = new TextEncoder();
-              const message = {
-                type: 'research-progress',
-                namespace: 'mastra',
-                payload: {
-                  queries: allQueries,
-                  completedQueries: completedQueries,
-                  phase: currentPhase,
-                },
-              };
-              streamController.enqueue(encoder.encode('data: '));
-              streamController.enqueue(encoder.encode(`${JSON.stringify(message)}\n\n`));
-              console.log('[ResearchWorkflow] ✓ Query added:', queryStr);
+              // Update UI: Add query to main content
+              try {
+                await addQueryTool.execute({
+                  context: { query: queryStr, phase: currentPhase },
+                  runtimeContext,
+                });
+                console.log('[ResearchWorkflow] ✓ Cedar UI: Query added:', queryStr);
+              } catch (error) {
+                console.error('[ResearchWorkflow] Failed to add query to UI:', error);
+              }
+              
+              // Update UI: Set query status to in-progress
+              try {
+                await updateQueryStatusTool.execute({
+                  context: { query: queryStr, status: 'in-progress' },
+                  runtimeContext,
+                });
+              } catch (error) {
+                console.error('[ResearchWorkflow] Failed to update query status:', error);
+              }
+              
+              // Emit progress update with new query (for chat panel)
+              if (streamController) {
+                const encoder = new TextEncoder();
+                const message = {
+                  type: 'research-progress',
+                  namespace: 'mastra',
+                  payload: {
+                    queries: allQueries,
+                    completedQueries: completedQueries,
+                    phase: currentPhase,
+                  },
+                };
+                streamController.enqueue(encoder.encode('data: '));
+                streamController.enqueue(encoder.encode(`${JSON.stringify(message)}\n\n`));
+                console.log('[ResearchWorkflow] ✓ Chat progress emitted');
+              }
             }
           }
         }
@@ -124,6 +165,7 @@ const researchStep = createStep({
         if (chunk.type === 'tool-result' && streamController) {
           const toolName = chunk.payload?.toolName;
           const args = chunk.payload?.args as any;
+          const toolResult = chunk.payload?.result as any;
           
           // Mark query as completed when webSearchTool finishes
           if (toolName === 'webSearchTool' && args?.query) {
@@ -131,25 +173,98 @@ const researchStep = createStep({
             if (!completedQueries.includes(queryStr)) {
               completedQueries.push(queryStr);
               
+              // Get result count from tool result
+              const resultCount = toolResult?.results?.length || 0;
+              
+              // Update UI: Mark query as completed
+              try {
+                await updateQueryStatusTool.execute({
+                  context: { 
+                    query: queryStr, 
+                    status: 'completed',
+                    resultCount 
+                  },
+                  runtimeContext,
+                });
+                console.log('[ResearchWorkflow] ✓ Cedar UI: Query completed:', queryStr);
+              } catch (error) {
+                console.error('[ResearchWorkflow] Failed to update query status:', error);
+              }
+              
+              // Update UI: Add research results
+              if (toolResult?.results) {
+                for (const res of toolResult.results.slice(0, 3)) {
+                  try {
+                    await addResearchResultTool.execute({
+                      context: {
+                        result: {
+                          title: res.title || 'Untitled',
+                          url: res.url || '',
+                          content: res.content || '',
+                          relevance: 'High',
+                        },
+                        queryId: queryStr,
+                      },
+                      runtimeContext,
+                    });
+                  } catch (error) {
+                    console.error('[ResearchWorkflow] Failed to add result:', error);
+                  }
+                }
+              }
+              
               // Update phase if we've completed initial queries
               if (completedQueries.length > 2 && currentPhase === 'initial') {
                 currentPhase = 'follow-up';
+                
+                // Update UI: Change phase to follow-up
+                try {
+                  await updateResearchPhaseTool.execute({
+                    context: { phase: 'follow-up-research', message: 'Conducting follow-up research...' },
+                    runtimeContext,
+                  });
+                } catch (error) {
+                  console.error('[ResearchWorkflow] Failed to update phase:', error);
+                }
               }
               
-              // Emit progress update
-              const encoder = new TextEncoder();
-              const message = {
-                type: 'research-progress',
-                namespace: 'mastra',
-                payload: {
-                  queries: allQueries,
-                  completedQueries: completedQueries,
-                  phase: currentPhase,
-                },
-              };
-              streamController.enqueue(encoder.encode('data: '));
-              streamController.enqueue(encoder.encode(`${JSON.stringify(message)}\n\n`));
-              console.log('[ResearchWorkflow] ✓ Query completed:', queryStr, `(${completedQueries.length}/${allQueries.length})`);
+              // Emit progress update (for chat panel)
+              if (streamController) {
+                const encoder = new TextEncoder();
+                const message = {
+                  type: 'research-progress',
+                  namespace: 'mastra',
+                  payload: {
+                    queries: allQueries,
+                    completedQueries: completedQueries,
+                    phase: currentPhase,
+                  },
+                };
+                streamController.enqueue(encoder.encode('data: '));
+                streamController.enqueue(encoder.encode(`${JSON.stringify(message)}\n\n`));
+                console.log('[ResearchWorkflow] ✓ Chat progress: Query completed:', queryStr, `(${completedQueries.length}/${allQueries.length})`);
+              }
+            }
+          }
+          
+          // Track learnings from extractLearningsTool
+          if (toolName === 'extractLearningsTool' && toolResult?.learnings) {
+            for (const learning of toolResult.learnings) {
+              try {
+                await addLearningTool.execute({
+                  context: {
+                    learning: {
+                      learning: learning.learning || '',
+                      source: learning.source || '',
+                      followUpQuestions: learning.followUpQuestions || [],
+                    },
+                  },
+                  runtimeContext,
+                });
+                console.log('[ResearchWorkflow] ✓ Cedar UI: Learning added');
+              } catch (error) {
+                console.error('[ResearchWorkflow] Failed to add learning:', error);
+              }
             }
           }
         }
@@ -161,7 +276,21 @@ const researchStep = createStep({
         learnings: result?.learnings?.length 
       });
 
-      // Emit final results
+      // Update UI: Mark research as complete
+      try {
+        await updateResearchPhaseTool.execute({
+          context: { 
+            phase: 'complete', 
+            message: 'Research complete! Review the findings below.' 
+          },
+          runtimeContext,
+        });
+        console.log('[ResearchWorkflow] ✓ Cedar UI: Research marked complete');
+      } catch (error) {
+        console.error('[ResearchWorkflow] Failed to update completion phase:', error);
+      }
+
+      // Emit final results (for chat panel)
       if (streamController && result) {
         const encoder = new TextEncoder();
         const message = {
@@ -174,7 +303,7 @@ const researchStep = createStep({
         };
         streamController.enqueue(encoder.encode('data: '));
         streamController.enqueue(encoder.encode(`${JSON.stringify(message)}\n\n`));
-        console.log('[ResearchWorkflow] ✓ Final results emitted');
+        console.log('[ResearchWorkflow] ✓ Chat: Final results emitted');
       }
 
       // Create a summary
